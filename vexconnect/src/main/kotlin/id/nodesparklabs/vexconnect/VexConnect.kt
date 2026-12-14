@@ -253,7 +253,9 @@ class VexConnectBridge internal constructor(
                     )
                 ))
             }
-            "session_delete" -> relayClient.close() // onCompletion emits Disconnected
+            // Only a delete the dApp encrypted ends the session; a bare one can
+            // be sent by anyone who knows the topic.
+            "session_delete" -> if (msg["payload"] is Map<*, *>) relayClient.close() // onCompletion emits Disconnected
         }
     }
 }
