@@ -83,15 +83,21 @@ internal class RelayClient(
                         }
                     }
 
-                    var map = json.toMap()
-
-                    val payloadObj = json.optJSONObject("payload")
-                    if (payloadObj != null && payloadObj.has("iv") && payloadObj.has("ct")) {
+                    // "payload" in the map handed on is always the decrypted
+                    // envelope: a payload sent in the clear, or one that does
+                    // not decrypt with the session key, did not come from the
+                    // dApp (anyone who knows the topic can post to it), so the
+                    // message is dropped.
+                    val map = json.toMap().toMutableMap()
+                    map.remove("payload")
+                    if (json.has("payload")) {
+                        val payloadObj = json.optJSONObject("payload") ?: return
+                        if (!payloadObj.has("iv") || !payloadObj.has("ct")) return
                         val decrypted = CryptoBox.decrypt(
                             key,
                             CryptoBox.Envelope(payloadObj.getString("iv"), payloadObj.getString("ct")),
                         )
-                        map = map.toMutableMap().also { it["payload"] = JSONObject(decrypted).toMap() }
+                        map["payload"] = JSONObject(decrypted).toMap()
                     }
 
                     _channel.trySend(map)
