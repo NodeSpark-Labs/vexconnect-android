@@ -7,6 +7,8 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
@@ -36,14 +38,14 @@ internal class RelayClient(
     /** 1 = legacy protocol, 2 = direction keys + AAD + seq + encrypted ping/pong. */
     val protocol: Int = 1,
     lastRecvSeq: Long = 0,
+    lastSendSeq: Long = 0,
 ) {
     private val recvKey: ByteArray = if (protocol == 2) CryptoBox.d2wKey(key) else key
     private val sendKey: ByteArray = if (protocol == 2) CryptoBox.w2dKey(key) else key
 
-    /** v2: highest seq accepted from the dApp. Persist it with the session for replay protection after restart. */
-    @Volatile var lastRecvSeq: Long = lastRecvSeq
-        private set
-    @Volatile private var lastSendSeq: Long = 0
+    private val _seqState = MutableStateFlow(SeqState(lastRecvSeq, lastSendSeq))
+    /** v2 counters; the bridge exposes them so the wallet can persist them. */
+    val seqState: StateFlow<SeqState> = _seqState
 
     private val client = OkHttpClient.Builder()
         .connectTimeout(15, TimeUnit.SECONDS)
@@ -177,10 +179,19 @@ internal class RelayClient(
                 CryptoBox.aadV2(type, topic),
             )
             val payload = JSONObject(decrypted).toMap().toMutableMap()
-            val seq = (payload.remove("seq") as? Number)?.toLong() ?: return
+            val seq = when (val s = payload.remove("seq")) {
+                is Int -> s.toLong()
+                is Long -> s
+                else -> return // fractional or out-of-range numbers are not valid seq values
+            }
+            if (seq <= 0 || seq > MAX_SAFE_INTEGER) return
+            // dApp seq values are clock based (>= its Date.now()), so anything
+            // older than the window is a replay even if the stored counter was lost.
+            if (seq < System.currentTimeMillis() - REPLAY_WINDOW_MS) return
             synchronized(this) {
-                if (seq <= lastRecvSeq) return
-                lastRecvSeq = seq
+                val s = _seqState.value
+                if (seq <= s.lastRecv) return
+                _seqState.value = s.copy(lastRecv = seq)
             }
             if (type == "ping") {
                 val nonce = payload["nonce"] as? String ?: return
@@ -195,8 +206,10 @@ internal class RelayClient(
      * stored counters still sends numbers above everything it sent before. */
     @Synchronized
     private fun nextSendSeq(): Long {
-        lastSendSeq = maxOf(lastSendSeq + 1, System.currentTimeMillis())
-        return lastSendSeq
+        val s = _seqState.value
+        val next = maxOf(s.lastSend + 1, System.currentTimeMillis())
+        _seqState.value = s.copy(lastSend = next)
+        return next
     }
 
     fun sendMessage(type: String, payload: Map<String, Any?>, pub: String? = null) {
@@ -226,6 +239,9 @@ internal class RelayClient(
         _channel.close()
     }
 }
+
+private const val REPLAY_WINDOW_MS = 10 * 60_000L
+private const val MAX_SAFE_INTEGER = 9_007_199_254_740_991L
 
 internal fun JSONObject.toMap(): Map<String, Any?> {
     val result = mutableMapOf<String, Any?>()

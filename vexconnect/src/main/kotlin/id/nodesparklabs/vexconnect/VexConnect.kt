@@ -39,10 +39,13 @@ object VexConnect {
         val dappPublicKey = try {
             Base64.decode(pubB64, Base64.URL_SAFE or Base64.NO_PADDING or Base64.NO_WRAP)
         } catch (_: IllegalArgumentException) { return null }
+        if (dappPublicKey.size != 32) return null
+        // The session id is part of the signed v2 approval; a UUID cannot carry the '|' separator.
+        val sid = uri.getQueryParameter("sid")?.takeIf { SID_RE.matches(it) } ?: return null
         val chainId = uri.getQueryParameter("chain")?.takeIf { it.matches(Regex("^[0-9a-f]{64}$")) }
         val version = if (uri.getQueryParameter("v") == "2" && chainId != null) 2 else 1
         VexConnectUri(
-            sessionId        = uri.getQueryParameter("sid")   ?: return null,
+            sessionId        = sid,
             relayUrl         = uri.getQueryParameter("relay") ?: return null,
             dappName         = uri.getQueryParameter("name")  ?: "Unknown dApp",
             dappUrl          = uri.getQueryParameter("url")   ?: "",
@@ -65,8 +68,8 @@ object VexConnect {
      * dApp can tell the real wallet from anyone else who saw the QR code.
      * Without a signer the session falls back to protocol v1.
      *
-     * @param expectedChainId the chain this wallet is on. For v2, pairing is
-     *   refused (IllegalArgumentException) when the dApp asks for another chain.
+     * @param expectedChainId the chain this wallet is on (default: Vexanium mainnet).
+     *   For v2, pairing is refused (IllegalArgumentException) when the dApp asks for another chain.
      */
     fun createBridge(
         uri: VexConnectUri,
@@ -74,11 +77,16 @@ object VexConnect {
         publicKey: String,
         permission: String = "active",
         signer: ApproveSigner? = null,
-        expectedChainId: String? = null,
+        expectedChainId: String = VEXANIUM_CHAIN_ID,
     ): VexConnectBridge {
         val useV2 = uri.version == 2 && signer != null && uri.chainId != null
-        if (useV2 && expectedChainId != null && uri.chainId != expectedChainId) {
-            throw IllegalArgumentException("VexConnect: dApp requested chain ${uri.chainId}, wallet is on $expectedChainId")
+        if (useV2) {
+            if (uri.chainId != expectedChainId) {
+                throw IllegalArgumentException("VexConnect: dApp requested chain ${uri.chainId}, wallet is on $expectedChainId")
+            }
+            require(NAME_RE.matches(account) && NAME_RE.matches(permission)) {
+                "VexConnect: invalid account or permission name"
+            }
         }
         val (walletPrivKey, walletPubKey) = CryptoBox.generateX25519KeyPair()
         val sessionKey = if (useV2) {
@@ -120,8 +128,9 @@ object VexConnect {
      * Re-creates a [VexConnectBridge] from a persisted session. ECDH was already performed
      * during the original session — the derived AES key is passed directly.
      *
-     * For a v2 session also pass the saved [VexConnectBridge.protocolVersion]
-     * and [VexConnectBridge.lastRecvSeq]; omitting them restores a v1 session.
+     * For a v2 session also pass the saved [VexConnectBridge.protocolVersion],
+     * [VexConnectBridge.seqState] values and [VexConnectBridge.permission];
+     * omitting protocolVersion restores a v1 session.
      */
     fun createBridgeRestored(
         sessionId: String,
@@ -135,10 +144,12 @@ object VexConnect {
         protocolVersion: Int = 1,
         lastRecvSeq: Long = 0,
         permission: String = "active",
+        lastSendSeq: Long = 0,
     ): VexConnectBridge {
         val relay = RelayClient(
             relayUrl = relayUrl, topic = sessionId, key = derivedKey,
-            protocol = if (protocolVersion == 2) 2 else 1, lastRecvSeq = lastRecvSeq,
+            protocol = if (protocolVersion == 2) 2 else 1,
+            lastRecvSeq = lastRecvSeq, lastSendSeq = lastSendSeq,
         )
         relay.connect()
         val bridge = VexConnectBridge(
@@ -190,7 +201,14 @@ class VexConnectBridge internal constructor(
     val protocolVersion: Int get() = relayClient.protocol
 
     /** v2: highest message sequence accepted from the dApp. Persist and restore it to keep replay protection across restarts. */
-    val lastRecvSeq: Long get() = relayClient.lastRecvSeq
+    val lastRecvSeq: Long get() = relayClient.seqState.value.lastRecv
+
+    /**
+     * v2 sequence counters. Collect it and save both values with the session
+     * whenever it changes; pass them back to createBridgeRestored. Without
+     * them, only messages older than 10 minutes are refused after a restart.
+     */
+    val seqState: StateFlow<SeqState> get() = relayClient.seqState
 
     private val scope = CoroutineScope(Dispatchers.IO + SupervisorJob())
 
@@ -346,3 +364,9 @@ internal class ApproveContext(
     val chainId: String,
     val signer: ApproveSigner,
 )
+
+/** v2 sequence counters of a session (see [VexConnectBridge.seqState]). */
+data class SeqState(val lastRecv: Long, val lastSend: Long)
+
+private val SID_RE = Regex("^[0-9A-Za-z-]{8,64}$")
+private val NAME_RE = Regex("^[a-z1-5.]{1,13}$")

@@ -80,11 +80,11 @@ val bridge = VexConnect.createBridge(
     publicKey       = "PUB_K1_...",          // a key that alone satisfies account@permission
     permission      = "active",
     signer          = ApproveSigner { digest -> mySigner.signDigest(digest) }, // returns "SIG_K1_..."
-    expectedChainId = VEXANIUM_CHAIN_ID,       // createBridge throws if the dApp asks for another chain
+    expectedChainId = VEXANIUM_CHAIN_ID,       // default; createBridge throws if the dApp asks for another chain
 )
 ```
 
-The signer gets a 32-byte SHA-256 digest: sign it directly, without hashing again, with the same code you use for transactions. Without a signer, or with an older dApp, the session uses protocol v1. Some dApps accept only v2.
+The signer gets a 32-byte SHA-256 digest: sign it directly, without hashing again, with the same code you use for transactions. Only ever pass it digests from `ApproveSigner`; never expose a "sign any digest" function to dApps. Without a signer, or with an older dApp, the session uses protocol v1. Some dApps accept only v2.
 
 ### 3. Handle requests
 
@@ -138,7 +138,7 @@ bridge.account
 bridge.publicKey
 bridge.permission
 bridge.protocolVersion // 1 or 2
-bridge.lastRecvSeq     // v2: save again whenever you persist the session
+bridge.seqState        // v2: StateFlow<SeqState>; collect it and save lastRecv/lastSend whenever it changes
 ```
 
 Restore it later with `createBridgeRestored`:
@@ -155,6 +155,7 @@ val bridge = VexConnect.createBridgeRestored(
     publicKey  = saved.publicKey,
     protocolVersion = saved.protocolVersion,
     lastRecvSeq     = saved.lastRecvSeq,
+    lastSendSeq     = saved.lastSendSeq,
     permission      = saved.permission,
 )
 ```

@@ -64,4 +64,11 @@ class ProtocolV2VectorsTest {
         assertEquals(32, v1.size)
         assert(!v1.contentEquals(master))
     }
+
+    @Test fun approveRefusesSeparatorInFields() {
+        val base = ApproveProof("s", "a", "b", "c", "alice", "active", 1L)
+        assertThrows(IllegalArgumentException::class.java) { base.copy(permission = "active|owner").message() }
+        assertThrows(IllegalArgumentException::class.java) { base.copy(sessionId = "x|y").message() }
+        assertEquals("vexconnect-approve-v2|s|a|b|c|alice|active|1", base.message())
+    }
 }

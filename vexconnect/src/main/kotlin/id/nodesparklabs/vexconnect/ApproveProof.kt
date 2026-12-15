@@ -30,10 +30,12 @@ internal data class ApproveProof(
     /** Unix time in seconds. */
     val timestamp: Long,
 ) {
-    fun message(): String = listOf(
-        "vexconnect-approve-v2", sessionId, dappPublicKeyB64, walletPublicKeyB64,
-        chainId, account, permission, timestamp.toString(),
-    ).joinToString("|")
+    fun message(): String {
+        val fields = listOf(sessionId, dappPublicKeyB64, walletPublicKeyB64, chainId, account, permission, timestamp.toString())
+        // A separator inside a field would let this signature verify for a different set of fields.
+        require(fields.none { '|' in it }) { "VexConnect: approval field contains '|'" }
+        return (listOf("vexconnect-approve-v2") + fields).joinToString("|")
+    }
 
     fun digest(): ByteArray =
         MessageDigest.getInstance("SHA-256").digest(message().toByteArray(Charsets.UTF_8))
