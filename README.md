@@ -32,7 +32,7 @@ Then add the dependency to your app module. Replace the version with the latest 
 
 ```kotlin
 dependencies {
-    implementation("com.github.NodeSpark-Labs:vexconnect-android:v1.0.4")
+    implementation("com.github.NodeSpark-Labs:vexconnect-android:v1.1.0")
 }
 ```
 
@@ -68,6 +68,23 @@ bridge.approve()
 // Or user taps Reject; this also closes the connection
 bridge.reject("User rejected")
 ```
+
+#### Protocol v2: prove the account (since v1.1.0)
+
+dApps on `@nodespark/vexconnect` 1.1.0 or later offer protocol v2 (`uri.version == 2`). Pass a signer and the wallet's chain id, and `approve()` signs the pairing with the account key so the dApp can verify on chain that this wallet controls the account:
+
+```kotlin
+val bridge = VexConnect.createBridge(
+    uri             = uri,
+    account         = "myaccount123",
+    publicKey       = "PUB_K1_...",          // a key that alone satisfies account@permission
+    permission      = "active",
+    signer          = ApproveSigner { digest -> mySigner.signDigest(digest) }, // returns "SIG_K1_..."
+    expectedChainId = VEXANIUM_CHAIN_ID,       // createBridge throws if the dApp asks for another chain
+)
+```
+
+The signer gets a 32-byte SHA-256 digest: sign it directly, without hashing again, with the same code you use for transactions. Without a signer, or with an older dApp, the session uses protocol v1. Some dApps accept only v2.
 
 ### 3. Handle requests
 
@@ -119,6 +136,9 @@ bridge.relayUrl
 bridge.key             // derived session key
 bridge.account
 bridge.publicKey
+bridge.permission
+bridge.protocolVersion // 1 or 2
+bridge.lastRecvSeq     // v2: save again whenever you persist the session
 ```
 
 Restore it later with `createBridgeRestored`:
@@ -133,6 +153,9 @@ val bridge = VexConnect.createBridgeRestored(
     derivedKey = saved.key,
     account    = saved.account,
     publicKey  = saved.publicKey,
+    protocolVersion = saved.protocolVersion,
+    lastRecvSeq     = saved.lastRecvSeq,
+    permission      = saved.permission,
 )
 ```
 
@@ -142,6 +165,7 @@ val bridge = VexConnect.createBridgeRestored(
 
 - The dApp and the wallet each create a one-time X25519 key pair. The session key is derived with ECDH and HKDF-SHA256.
 - Every message is encrypted with AES-256-GCM. The relay sees only the message type and session ID.
+- Protocol v2 uses one key per direction, binds each message to its type and session, numbers messages so old ones cannot be resent, and has the wallet sign the pairing with the account key.
 - The SDK never touches the wallet's private keys. Signing transactions stays in your wallet code.
 
 ## License

@@ -26,6 +26,7 @@ object VexConnect {
      * approval and derives the shared AES-256-GCM session key via ECDH + HKDF-SHA256.
      *
      * Format: vexconnect://wc?sid=UUID&relay=wss://HOST&name=DApp&url=https://...&pub=BASE64URL&icon=...
+     * Protocol v2 dApps add `v=2&chain=CHAIN_ID`.
      */
     fun parseUri(raw: String): VexConnectUri? = runCatching {
         var uri = Uri.parse(raw)
@@ -38,13 +39,18 @@ object VexConnect {
         val dappPublicKey = try {
             Base64.decode(pubB64, Base64.URL_SAFE or Base64.NO_PADDING or Base64.NO_WRAP)
         } catch (_: IllegalArgumentException) { return null }
+        val chainId = uri.getQueryParameter("chain")?.takeIf { it.matches(Regex("^[0-9a-f]{64}$")) }
+        val version = if (uri.getQueryParameter("v") == "2" && chainId != null) 2 else 1
         VexConnectUri(
-            sessionId     = uri.getQueryParameter("sid")   ?: return null,
-            relayUrl      = uri.getQueryParameter("relay") ?: return null,
-            dappName      = uri.getQueryParameter("name")  ?: "Unknown dApp",
-            dappUrl       = uri.getQueryParameter("url")   ?: "",
-            dappIcon      = uri.getQueryParameter("icon"),
-            dappPublicKey = dappPublicKey,
+            sessionId        = uri.getQueryParameter("sid")   ?: return null,
+            relayUrl         = uri.getQueryParameter("relay") ?: return null,
+            dappName         = uri.getQueryParameter("name")  ?: "Unknown dApp",
+            dappUrl          = uri.getQueryParameter("url")   ?: "",
+            dappIcon         = uri.getQueryParameter("icon"),
+            dappPublicKey    = dappPublicKey,
+            version          = version,
+            chainId          = chainId,
+            dappPublicKeyB64 = pubB64,
         )
     }.getOrNull()
 
@@ -52,20 +58,43 @@ object VexConnect {
      * Creates a [VexConnectBridge] for a new session from a scanned URI.
      * Generates an ephemeral X25519 keypair, derives the AES session key via ECDH+HKDF,
      * and stores the wallet's public key for inclusion in the approve/reject response.
+     *
+     * Protocol v2 is used when the dApp offers it (`uri.version == 2`) and a
+     * [signer] is given: [approve] then signs the pairing with the key of
+     * [publicKey], which must satisfy `account@permission` on chain, so the
+     * dApp can tell the real wallet from anyone else who saw the QR code.
+     * Without a signer the session falls back to protocol v1.
+     *
+     * @param expectedChainId the chain this wallet is on. For v2, pairing is
+     *   refused (IllegalArgumentException) when the dApp asks for another chain.
      */
     fun createBridge(
         uri: VexConnectUri,
         account: String,
         publicKey: String,
+        permission: String = "active",
+        signer: ApproveSigner? = null,
+        expectedChainId: String? = null,
     ): VexConnectBridge {
+        val useV2 = uri.version == 2 && signer != null && uri.chainId != null
+        if (useV2 && expectedChainId != null && uri.chainId != expectedChainId) {
+            throw IllegalArgumentException("VexConnect: dApp requested chain ${uri.chainId}, wallet is on $expectedChainId")
+        }
         val (walletPrivKey, walletPubKey) = CryptoBox.generateX25519KeyPair()
-        val sessionKey = CryptoBox.deriveSessionKey(walletPrivKey, uri.dappPublicKey)
+        val sessionKey = if (useV2) {
+            CryptoBox.deriveMasterKeyV2(walletPrivKey, uri.dappPublicKey, uri.sessionId)
+        } else {
+            CryptoBox.deriveSessionKey(walletPrivKey, uri.dappPublicKey)
+        }
         val walletPubKeyB64 = Base64.encodeToString(
             walletPubKey,
             Base64.URL_SAFE or Base64.NO_PADDING or Base64.NO_WRAP,
         )
 
-        val relay = RelayClient(relayUrl = uri.relayUrl, topic = uri.sessionId, key = sessionKey)
+        val relay = RelayClient(
+            relayUrl = uri.relayUrl, topic = uri.sessionId, key = sessionKey,
+            protocol = if (useV2) 2 else 1,
+        )
         relay.connect()
         val bridge = VexConnectBridge(
             pendingSession  = PendingSession(
@@ -80,6 +109,8 @@ object VexConnect {
             relayUrl        = uri.relayUrl,
             key             = sessionKey,
             walletPubKeyB64 = walletPubKeyB64,
+            permission      = permission,
+            approveContext  = if (useV2) ApproveContext(uri.dappPublicKeyB64, uri.chainId!!, signer!!) else null,
         )
         bridge.startListening()
         return bridge
@@ -88,6 +119,9 @@ object VexConnect {
     /**
      * Re-creates a [VexConnectBridge] from a persisted session. ECDH was already performed
      * during the original session — the derived AES key is passed directly.
+     *
+     * For a v2 session also pass the saved [VexConnectBridge.protocolVersion]
+     * and [VexConnectBridge.lastRecvSeq]; omitting them restores a v1 session.
      */
     fun createBridgeRestored(
         sessionId: String,
@@ -98,8 +132,14 @@ object VexConnect {
         derivedKey: ByteArray,
         account: String,
         publicKey: String,
+        protocolVersion: Int = 1,
+        lastRecvSeq: Long = 0,
+        permission: String = "active",
     ): VexConnectBridge {
-        val relay = RelayClient(relayUrl = relayUrl, topic = sessionId, key = derivedKey)
+        val relay = RelayClient(
+            relayUrl = relayUrl, topic = sessionId, key = derivedKey,
+            protocol = if (protocolVersion == 2) 2 else 1, lastRecvSeq = lastRecvSeq,
+        )
         relay.connect()
         val bridge = VexConnectBridge(
             pendingSession  = PendingSession(
@@ -114,6 +154,8 @@ object VexConnect {
             relayUrl        = relayUrl,
             key             = derivedKey,
             walletPubKeyB64 = null,
+            permission      = permission,
+            approveContext  = null,
         )
         bridge.startListening()
         return bridge
@@ -139,7 +181,17 @@ class VexConnectBridge internal constructor(
     val key: ByteArray,
     /** Wallet's ephemeral X25519 public key sent back to dApp in approve/reject. Null for restored sessions. */
     private val walletPubKeyB64: String?,
+    /** Permission of [account] that [publicKey] belongs to (signed in v2). */
+    val permission: String = "active",
+    /** v2 pairing only: what the approval signature binds. */
+    private val approveContext: ApproveContext? = null,
 ) {
+    /** 1 or 2. Persist it with the session and pass it to createBridgeRestored. */
+    val protocolVersion: Int get() = relayClient.protocol
+
+    /** v2: highest message sequence accepted from the dApp. Persist and restore it to keep replay protection across restarts. */
+    val lastRecvSeq: Long get() = relayClient.lastRecvSeq
+
     private val scope = CoroutineScope(Dispatchers.IO + SupervisorJob())
 
     private val _events = MutableSharedFlow<VexConnectEvent>(
@@ -155,15 +207,42 @@ class VexConnectBridge internal constructor(
     val isReconnecting: StateFlow<Boolean> = _isReconnecting
 
     suspend fun approve() = withContext(Dispatchers.IO) {
-        relayClient.sendMessage(
-            type = "session_approve",
-            payload = mapOf(
-                "approved"  to true,
-                "account"   to account,
-                "publicKey" to publicKey,
-            ),
-            pub = walletPubKeyB64,
-        )
+        val ctx = approveContext
+        val walletPub = walletPubKeyB64
+        if (relayClient.protocol == 2 && ctx != null && walletPub != null) {
+            val ts = System.currentTimeMillis() / 1000
+            val digest = ApproveProof(
+                sessionId          = pendingSession.sessionId,
+                dappPublicKeyB64   = ctx.dappPublicKeyB64,
+                walletPublicKeyB64 = walletPub,
+                chainId            = ctx.chainId,
+                account            = account,
+                permission         = permission,
+                timestamp          = ts,
+            ).digest()
+            relayClient.sendMessage(
+                type = "session_approve",
+                payload = mapOf(
+                    "v"          to 2,
+                    "account"    to account,
+                    "permission" to permission,
+                    "publicKey"  to publicKey,
+                    "sig"        to ctx.signer.sign(digest),
+                    "ts"         to ts,
+                ),
+                pub = walletPub,
+            )
+        } else {
+            relayClient.sendMessage(
+                type = "session_approve",
+                payload = mapOf(
+                    "approved"  to true,
+                    "account"   to account,
+                    "publicKey" to publicKey,
+                ),
+                pub = walletPub,
+            )
+        }
     }
 
     suspend fun reject(reason: String = "User rejected") = withContext(Dispatchers.IO) {
@@ -261,3 +340,9 @@ class VexConnectBridge internal constructor(
         }
     }
 }
+
+internal class ApproveContext(
+    val dappPublicKeyB64: String,
+    val chainId: String,
+    val signer: ApproveSigner,
+)
