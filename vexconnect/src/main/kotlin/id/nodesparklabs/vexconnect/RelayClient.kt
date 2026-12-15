@@ -7,6 +7,8 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
@@ -31,8 +33,20 @@ import java.util.concurrent.TimeUnit
 internal class RelayClient(
     private val relayUrl: String,
     private val topic: String,
+    /** v1: the session key (both directions). v2: the master key. */
     private val key: ByteArray,
+    /** 1 = legacy protocol, 2 = direction keys + AAD + seq + encrypted ping/pong. */
+    val protocol: Int = 1,
+    lastRecvSeq: Long = 0,
+    lastSendSeq: Long = 0,
 ) {
+    private val recvKey: ByteArray = if (protocol == 2) CryptoBox.d2wKey(key) else key
+    private val sendKey: ByteArray = if (protocol == 2) CryptoBox.w2dKey(key) else key
+
+    private val _seqState = MutableStateFlow(SeqState(lastRecvSeq, lastSendSeq))
+    /** v2 counters; the bridge exposes them so the wallet can persist them. */
+    val seqState: StateFlow<SeqState> = _seqState
+
     private val client = OkHttpClient.Builder()
         .connectTimeout(15, TimeUnit.SECONDS)
         .readTimeout(0, TimeUnit.SECONDS)
@@ -70,6 +84,7 @@ internal class RelayClient(
             }
 
             override fun onMessage(ws: WebSocket, text: String) {
+                if (protocol == 2) { onMessageV2(ws, text); return }
                 try {
                     val json = JSONObject(text)
                     when (json.optString("type")) {
@@ -144,8 +159,66 @@ internal class RelayClient(
         }
     }
 
+    /**
+     * Protocol v2: every message must be sealed by the dApp with the
+     * dApp->wallet key, bound to its type and topic (AAD), and carry a seq
+     * higher than the last one accepted. A bare ping gets no answer, so a
+     * stranger who knows the topic cannot probe whether the wallet is online.
+     */
+    private fun onMessageV2(ws: WebSocket, text: String) {
+        try {
+            val json = JSONObject(text)
+            val type = json.optString("type")
+            if (type.isEmpty() || type == "subscribe") return
+            if (json.optInt("v") != 2 || json.optString("topic") != topic) return
+            val payloadObj = json.optJSONObject("payload") ?: return
+            if (!payloadObj.has("iv") || !payloadObj.has("ct")) return
+            val decrypted = CryptoBox.decrypt(
+                recvKey,
+                CryptoBox.Envelope(payloadObj.getString("iv"), payloadObj.getString("ct")),
+                CryptoBox.aadV2(type, topic),
+            )
+            val payload = JSONObject(decrypted).toMap().toMutableMap()
+            val seq = when (val s = payload.remove("seq")) {
+                is Int -> s.toLong()
+                is Long -> s
+                else -> return // fractional or out-of-range numbers are not valid seq values
+            }
+            if (seq <= 0 || seq > MAX_SAFE_INTEGER) return
+            // dApp seq values are clock based (>= its Date.now()), so anything
+            // older than the window is a replay even if the stored counter was lost.
+            if (seq < System.currentTimeMillis() - REPLAY_WINDOW_MS) return
+            synchronized(this) {
+                val s = _seqState.value
+                if (seq <= s.lastRecv) return
+                _seqState.value = s.copy(lastRecv = seq)
+            }
+            if (type == "ping") {
+                val nonce = payload["nonce"] as? String ?: return
+                sendMessage("pong", mapOf("nonce" to nonce))
+                return
+            }
+            _channel.trySend(mapOf("type" to type, "topic" to topic, "payload" to payload))
+        } catch (_: Exception) { }
+    }
+
+    /** Strictly increasing and clock-based, so a wallet that restarted without
+     * stored counters still sends numbers above everything it sent before. */
+    @Synchronized
+    private fun nextSendSeq(): Long {
+        val s = _seqState.value
+        val next = maxOf(s.lastSend + 1, System.currentTimeMillis())
+        _seqState.value = s.copy(lastSend = next)
+        return next
+    }
+
     fun sendMessage(type: String, payload: Map<String, Any?>, pub: String? = null) {
-        val env = CryptoBox.encrypt(key, JSONObject(payload).toString())
+        val env = if (protocol == 2) {
+            val sealed = payload.toMutableMap().apply { put("seq", nextSendSeq()) }
+            CryptoBox.encrypt(sendKey, JSONObject(sealed as Map<*, *>).toString(), CryptoBox.aadV2(type, topic))
+        } else {
+            CryptoBox.encrypt(key, JSONObject(payload).toString())
+        }
         webSocket?.send(JSONObject().apply {
             put("type", type)
             put("topic", topic)
@@ -154,6 +227,7 @@ internal class RelayClient(
                 put("ct", env.ct)
             })
             if (pub != null) put("pub", pub)
+            if (protocol == 2) put("v", 2)
         }.toString())
     }
 
@@ -165,6 +239,9 @@ internal class RelayClient(
         _channel.close()
     }
 }
+
+private const val REPLAY_WINDOW_MS = 10 * 60_000L
+private const val MAX_SAFE_INTEGER = 9_007_199_254_740_991L
 
 internal fun JSONObject.toMap(): Map<String, Any?> {
     val result = mutableMapOf<String, Any?>()

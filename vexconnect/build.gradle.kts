@@ -28,6 +28,8 @@ dependencies {
     // code, works down to minSdk 21 (Android's own XDH crypto provider
     // support is inconsistent/absent on older API levels).
     implementation(libs.bouncycastle)
+
+    testImplementation(libs.junit)
 }
 
 afterEvaluate {
@@ -37,7 +39,7 @@ afterEvaluate {
                 from(components["release"])
                 groupId    = "com.github.NodeSpark-Labs"
                 artifactId = "vexconnect-android"
-                version    = "1.0.4"
+                version    = "1.1.0"
             }
         }
         repositories {
